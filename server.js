@@ -37,8 +37,12 @@ function leave(id,code){
   if(r.hostId===id){ r.hostId=r.players[0].id; ball(code,{type:'HOST_CHANGED',hostId:r.hostId}); }
   if(r.game==='gartic'&&r.gartic?.submitted){ r.gartic.submitted.add(id); if(r.gartic.submitted.size>=r.players.length) garticAdv(code); }
   if(r.game==='alias'&&r.alias?.explainerId===id) aliasNextTurn(code);
+  if(r.game==='heist'&&r.heist&&!r.heist.ended){
+    const h=r.heist; h.submitted.delete(id); delete h.actions[id]; delete h.shares[id]; h.escapeVotes.delete(id);
+    if(r.players.length&&h.submitted.size>=r.players.length){ clearTimeout(h.t); heistResolve(code); }
+  }
 }
-function clearTimers(r){ clearTimeout(r._t); if(r.gartic) clearTimeout(r.gartic.t); if(r.alias) clearTimeout(r.alias.t); }
+function clearTimers(r){ clearTimeout(r._t); if(r.gartic) clearTimeout(r.gartic.t); if(r.alias) clearTimeout(r.alias.t); if(r.heist) clearTimeout(r.heist.t); }
 
 wss.on('connection',ws=>{
   const id=uid();
@@ -88,7 +92,7 @@ const H={
     const u=users.get(cl.username)||{};
     const code=genCode();
     const player={id:cl.id,name:cl.name,color:u.color||'#ff4dab',emoji:u.emoji||'🎮',score:0};
-    const room={code,name:msg.roomName||cl.name+"'s Room",game:msg.game||'lobby',hostId:cl.id,maxPlayers:Math.min(msg.maxPlayers||10,10),status:'waiting',players:[player],chat:[],gameState:{},created:Date.now(),gartic:null,alias:null,_t:null};
+    const room={code,name:msg.roomName||cl.name+"'s Room",game:msg.game||'lobby',hostId:cl.id,maxPlayers:Math.min(msg.maxPlayers||10,10),status:'waiting',players:[player],chat:[],gameState:{},created:Date.now(),gartic:null,alias:null,heist:null,_t:null};
     rooms.set(code,room); cl.roomCode=code;
     send(ws,{type:'ROOM_CREATED',room:roomPub(room),you:player});
   },
@@ -128,6 +132,7 @@ const H={
     if(msg.game==='gartic') garticInit(r.code,msg.words,msg.roundTime);
     else if(msg.game==='alias') aliasInit(r.code,msg.words,msg.roundTime);
     else if(msg.game==='uno') unoInit(r.code);
+    else if(msg.game==='heist') heistInit(r.code,msg.roundTime,msg.rounds);
     else ball(r.code,{type:'GAME_STARTED',game:msg.game,state:r.gameState,players:r.players});
   },
 
@@ -186,6 +191,30 @@ const H={
     r.gameState=ns; ball(r.code,{type:'GAME_STATE',state:ns,from:cl.id});
   },
   UNO_UNO(ws,cl){ const r=rooms.get(cl.roomCode); if(!r)return; ball(r.code,{type:'UNO_SHOUT',name:cl.name}); },
+
+  // HEIST
+  HEIST_ACTION(ws,cl,msg){
+    const r=rooms.get(cl.roomCode); const h=r?.heist; if(!h||h.ended)return;
+    if(h.submitted.has(cl.id))return;
+    const type=msg.action; if(!['contribute','steal','sabotage'].includes(type))return;
+    let targetId=null;
+    if(type==='sabotage'){
+      if(h.mission==='lockdown'){ send(ws,{type:'HEIST_ERR',msg:'חבלה נעולה הסיבוב הזה'}); return; }
+      targetId=msg.targetId;
+      if(!targetId||targetId===cl.id||!r.players.find(p=>p.id===targetId)){ send(ws,{type:'HEIST_ERR',msg:'מטרה לא חוקית'}); return; }
+    }
+    h.actions[cl.id]={type,targetId};
+    h.submitted.add(cl.id);
+    ball(r.code,{type:'HEIST_SUBMITTED',playerId:cl.id,count:h.submitted.size,total:r.players.length});
+    if(h.submitted.size>=r.players.length){ clearTimeout(h.t); heistResolve(r.code); }
+  },
+  HEIST_VOTE_ESCAPE(ws,cl){
+    const r=rooms.get(cl.roomCode); const h=r?.heist; if(!h||h.ended||h.round<3)return;
+    h.escapeVotes.add(cl.id);
+    const need=Math.ceil(r.players.length/2);
+    ball(r.code,{type:'HEIST_ESCAPE_VOTE',votes:h.escapeVotes.size,need,total:r.players.length});
+    if(h.escapeVotes.size>=need){ clearTimeout(h.t); heistEnd(r.code,'escaped'); }
+  },
 };
 
 // ── GARTIC ────────────────────────────────────────────────────────────────────
@@ -287,6 +316,107 @@ function unoInit(code){
   top.ac=top.color; fakeNs.discard.push(top);
   const ns={players,deck:fakeNs.deck,discard:fakeNs.discard,currentIdx:0,dir:1,drawPending:0,over:false,winner:null,lastAction:'Game started!',saidUno:{}};
   r.gameState=ns; ball(code,{type:'GAME_STARTED',game:'uno',state:ns,players:r.players});
+}
+
+// ── HEIST ─────────────────────────────────────────────────────────────────────
+// Push-your-luck social deduction: each round every player secretly picks
+// CONTRIBUTE (grow the shared vault, safe), STEAL (grab a cut for yourself,
+// noisy), or SABOTAGE (secretly rob another player, very noisy). A mission
+// card reshuffles the rules every round, and a rising alarm meter is the
+// doom clock — if it maxes out the whole vault is lost. Players can also
+// vote (from round 3 on) to cash out early and split whatever's banked.
+const HEIST_MISSIONS=[
+  {id:'double_vault',   name:'הכפלת הקופה', desc:'תרומות מכפילות את הערך שלהן הסיבוב הזה'},
+  {id:'silent_alarm',   name:'אזעקה שקטה',  desc:'עליית האזעקה מופחתת בחצי'},
+  {id:'heat_wave',      name:'גל חום',       desc:'כל פעולה מעלה את האזעקה כפול'},
+  {id:'eagle_eye',      name:'עין הנשר',    desc:'סיכוי גבוה יותר לתפוס חבלנים'},
+  {id:'jackpot',        name:'ג׳קפוט',      desc:'בונוס אקראי נוסף נכנס לקופה בתחילת הסיבוב'},
+  {id:'lockdown',       name:'נעילה',        desc:'חבלה אסורה הסיבוב הזה'},
+  {id:'generous_vault', name:'קופה נדיבה', desc:'גניבה פוגעת פחות בקופה המשותפת'},
+];
+function heistInit(code,rt,rounds){
+  const r=rooms.get(code); if(!r)return;
+  const shares={}; r.players.forEach(p=>{shares[p.id]=0; p.score=0;});
+  r.heist={round:1,totalRounds:Math.min(Math.max(rounds||7,3),12),vault:0,alarm:0,shares,actions:{},submitted:new Set(),t:null,mission:null,lastMission:null,jackpotBonus:0,history:[],escapeVotes:new Set(),rt:rt||22,ended:false};
+  r.gameState={vault:0,alarm:0,round:1};
+  ball(code,{type:'GAME_STARTED',game:'heist',players:r.players});
+  setTimeout(()=>heistRound(code),900);
+}
+function heistRound(code){
+  const r=rooms.get(code); const h=r?.heist; if(!h||h.ended)return;
+  if(h.round>h.totalRounds||h.alarm>=100){ heistEnd(code,h.alarm>=100?'busted':'completed'); return; }
+  h.actions={}; h.submitted=new Set(); h.escapeVotes=new Set();
+  const pool=HEIST_MISSIONS.filter(m=>m.id!==h.lastMission);
+  const mission=pool[~~(Math.random()*pool.length)];
+  h.mission=mission.id; h.lastMission=mission.id;
+  h.jackpotBonus=0;
+  if(mission.id==='jackpot'){ h.jackpotBonus=8+~~(Math.random()*15); h.vault+=h.jackpotBonus; }
+  ball(code,{type:'HEIST_ROUND',round:h.round,total:h.totalRounds,vault:h.vault,alarm:h.alarm,mission:mission.id,missionName:mission.name,missionDesc:mission.desc,jackpotBonus:h.jackpotBonus,timerSec:h.rt,players:r.players.map(p=>({id:p.id,name:p.name}))});
+  clearTimeout(h.t);
+  h.t=setTimeout(()=>heistResolve(code),(h.rt+2)*1000);
+}
+function heistResolve(code){
+  const r=rooms.get(code); const h=r?.heist; if(!h||h.ended)return;
+  clearTimeout(h.t);
+  r.players.forEach(p=>{ if(!h.actions[p.id]) h.actions[p.id]={type:'contribute',targetId:null,auto:true}; });
+  const mission=h.mission;
+  const alarmMult=mission==='heat_wave'?2:mission==='silent_alarm'?0.5:1;
+  const vaultCutMult=mission==='generous_vault'?0.5:1;
+  const contributeMult=mission==='double_vault'?2:1;
+  const catchBonus=mission==='eagle_eye'?0.25:0;
+  const entries=Object.entries(h.actions);
+  const stealers=entries.filter(([,a])=>a.type==='steal');
+  const saboteurs=entries.filter(([,a])=>a.type==='sabotage');
+  const contributors=entries.filter(([,a])=>a.type==='contribute');
+  const report=[];
+  contributors.forEach(([pid])=>{
+    const p=r.players.find(pp=>pp.id===pid); if(!p)return;
+    const amt=10*contributeMult;
+    h.vault+=amt; h.shares[pid]=(h.shares[pid]||0)+1; p.score+=2;
+    report.push({id:pid,name:p.name,action:'contribute',amount:amt});
+  });
+  stealers.forEach(([pid])=>{
+    const p=r.players.find(pp=>pp.id===pid); if(!p)return;
+    const cut=Math.max(5,Math.floor((h.vault*0.35*vaultCutMult)/stealers.length));
+    const taken=Math.min(cut,h.vault);
+    h.vault-=taken; p.score+=taken;
+    h.alarm=Math.min(100,Math.round(h.alarm+8*alarmMult));
+    report.push({id:pid,name:p.name,action:'steal',amount:taken});
+  });
+  saboteurs.forEach(([pid,a])=>{
+    const p=r.players.find(pp=>pp.id===pid); const target=r.players.find(pp=>pp.id===a.targetId);
+    if(!p||!target)return;
+    const stolen=Math.min(15,Math.max(0,target.score));
+    target.score-=stolen; p.score+=stolen;
+    h.alarm=Math.min(100,Math.round(h.alarm+15*alarmMult));
+    const chance=Math.min(0.9,0.2+0.12*(saboteurs.length-1)+catchBonus);
+    const caught=Math.random()<chance;
+    if(caught) p.score=Math.max(0,p.score-10);
+    report.push({id:pid,name:p.name,action:'sabotage',targetId:target.id,targetName:target.name,amount:stolen,caught});
+  });
+  h.history.push({round:h.round,mission,vaultAfter:h.vault,alarmAfter:h.alarm});
+  r.gameState={vault:h.vault,alarm:h.alarm,round:h.round};
+  ball(code,{type:'HEIST_RESULT',round:h.round,total:h.totalRounds,mission,vault:h.vault,alarm:h.alarm,report,players:r.players.map(p=>({id:p.id,name:p.name,score:p.score}))});
+  h.round++;
+  if(h.alarm>=100){ setTimeout(()=>heistEnd(code,'busted'),1200); return; }
+  if(h.round>h.totalRounds){ setTimeout(()=>heistEnd(code,'completed'),1200); return; }
+  setTimeout(()=>heistRound(code),4200);
+}
+function heistEnd(code,reason){
+  const r=rooms.get(code); const h=r?.heist; if(!h||h.ended)return;
+  h.ended=true; clearTimeout(h.t);
+  const split=[];
+  if(reason!=='busted'&&h.vault>0){
+    const totalShares=Object.values(h.shares).reduce((a,b)=>a+b,0);
+    if(totalShares>0) r.players.forEach(p=>{
+      const sh=h.shares[p.id]||0; if(!sh)return;
+      const cut=Math.floor(h.vault*(sh/totalShares));
+      p.score+=cut; split.push({id:p.id,name:p.name,cut});
+    });
+  }
+  r.status='waiting';
+  const final=r.players.map(p=>({id:p.id,name:p.name,score:p.score})).sort((a,b)=>b.score-a.score);
+  ball(code,{type:'HEIST_END',reason,vault:h.vault,alarm:h.alarm,split,final});
 }
 
 setInterval(()=>{const cut=Date.now()-8*3600000; rooms.forEach((r,c)=>{if(r.created<cut){clearTimers(r);rooms.delete(c);}});},1800000);
