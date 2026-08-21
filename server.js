@@ -41,8 +41,12 @@ function leave(id,code){
     const h=r.heist; h.submitted.delete(id); delete h.actions[id]; delete h.shares[id]; h.escapeVotes.delete(id);
     if(r.players.length&&h.submitted.size>=r.players.length){ clearTimeout(h.t); heistResolve(code); }
   }
+  if(r.game==='echo'&&r.echo&&!r.echo.ended){
+    const e=r.echo; e.submitted.delete(id); delete e.actions[id];
+    if(r.players.length&&e.submitted.size>=r.players.length){ clearTimeout(e.t); echoResolve(code); }
+  }
 }
-function clearTimers(r){ clearTimeout(r._t); if(r.gartic) clearTimeout(r.gartic.t); if(r.alias) clearTimeout(r.alias.t); if(r.heist) clearTimeout(r.heist.t); }
+function clearTimers(r){ clearTimeout(r._t); if(r.gartic) clearTimeout(r.gartic.t); if(r.alias) clearTimeout(r.alias.t); if(r.heist) clearTimeout(r.heist.t); if(r.echo) clearTimeout(r.echo.t); }
 
 wss.on('connection',ws=>{
   const id=uid();
@@ -92,7 +96,7 @@ const H={
     const u=users.get(cl.username)||{};
     const code=genCode();
     const player={id:cl.id,name:cl.name,color:u.color||'#ff4dab',emoji:u.emoji||'🎮',score:0};
-    const room={code,name:msg.roomName||cl.name+"'s Room",game:msg.game||'lobby',hostId:cl.id,maxPlayers:Math.min(msg.maxPlayers||10,10),status:'waiting',players:[player],chat:[],gameState:{},created:Date.now(),gartic:null,alias:null,heist:null,_t:null};
+    const room={code,name:msg.roomName||cl.name+"'s Room",game:msg.game||'lobby',hostId:cl.id,maxPlayers:Math.min(msg.maxPlayers||10,10),status:'waiting',players:[player],chat:[],gameState:{},created:Date.now(),gartic:null,alias:null,heist:null,echo:null,_t:null};
     rooms.set(code,room); cl.roomCode=code;
     send(ws,{type:'ROOM_CREATED',room:roomPub(room),you:player});
   },
@@ -133,6 +137,7 @@ const H={
     else if(msg.game==='alias') aliasInit(r.code,msg.words,msg.roundTime);
     else if(msg.game==='uno') unoInit(r.code);
     else if(msg.game==='heist') heistInit(r.code,msg.roundTime,msg.rounds);
+    else if(msg.game==='echo') echoInit(r.code,msg.roundTime,msg.rounds);
     else ball(r.code,{type:'GAME_STARTED',game:msg.game,state:r.gameState,players:r.players});
   },
 
@@ -214,6 +219,17 @@ const H={
     const need=Math.ceil(r.players.length/2);
     ball(r.code,{type:'HEIST_ESCAPE_VOTE',votes:h.escapeVotes.size,need,total:r.players.length});
     if(h.escapeVotes.size>=need){ clearTimeout(h.t); heistEnd(r.code,'escaped'); }
+  },
+
+  // ECHO
+  ECHO_ACTION(ws,cl,msg){
+    const r=rooms.get(cl.roomCode); const e=r?.echo; if(!e||e.ended)return;
+    if(e.submitted.has(cl.id))return;
+    const type=msg.action; if(!['ping','collect','advance'].includes(type))return;
+    e.actions[cl.id]={type};
+    e.submitted.add(cl.id);
+    ball(r.code,{type:'ECHO_SUBMITTED',playerId:cl.id,count:e.submitted.size,total:r.players.length});
+    if(e.submitted.size>=r.players.length){ clearTimeout(e.t); echoResolve(r.code); }
   },
 };
 
@@ -417,6 +433,72 @@ function heistEnd(code,reason){
   r.status='waiting';
   const final=r.players.map(p=>({id:p.id,name:p.name,score:p.score})).sort((a,b)=>b.score-a.score);
   ball(code,{type:'HEIST_END',reason,vault:h.vault,alarm:h.alarm,split,final});
+}
+
+// ── ECHO ──────────────────────────────────────────────────────────────────────
+// Co-op/competitive dive: each round everyone secretly picks PING (lights up
+// the cave for the whole team so COLLECT pays out big, but wakes the dark and
+// raises the alarm), COLLECT (cash in crystals — pays off only if someone
+// pinged this round, otherwise scraps), or ADVANCE (push deeper for steady
+// depth score). Nobody wants to be the only one pinging; nobody scores much
+// if everyone just advances. Alarm cools off on rounds with no ping.
+function echoInit(code,rt,rounds){
+  const r=rooms.get(code); if(!r)return;
+  r.players.forEach(p=>{p.score=0; p.depth=0;});
+  r.echo={round:1,totalRounds:Math.min(Math.max(rounds||8,4),14),alarm:0,actions:{},submitted:new Set(),t:null,rt:rt||20,ended:false};
+  r.gameState={round:1,alarm:0,depth:0};
+  ball(code,{type:'GAME_STARTED',game:'echo',players:r.players});
+  setTimeout(()=>echoRound(code),900);
+}
+function echoRound(code){
+  const r=rooms.get(code); const e=r?.echo; if(!e||e.ended)return;
+  if(e.round>e.totalRounds){ echoEnd(code); return; }
+  e.actions={}; e.submitted=new Set();
+  ball(code,{type:'ECHO_ROUND',round:e.round,total:e.totalRounds,alarm:e.alarm,timerSec:e.rt,players:r.players.map(p=>({id:p.id,name:p.name,depth:p.depth||0}))});
+  clearTimeout(e.t);
+  e.t=setTimeout(()=>echoResolve(code),(e.rt+2)*1000);
+}
+function echoResolve(code){
+  const r=rooms.get(code); const e=r?.echo; if(!e||e.ended)return;
+  clearTimeout(e.t);
+  r.players.forEach(p=>{ if(!e.actions[p.id]) e.actions[p.id]={type:'advance',auto:true}; });
+  const entries=Object.entries(e.actions);
+  const pingers=entries.filter(([,a])=>a.type==='ping');
+  const collectors=entries.filter(([,a])=>a.type==='collect');
+  const advancers=entries.filter(([,a])=>a.type==='advance');
+  const revealed=pingers.length>0;
+  const report=[];
+  advancers.forEach(([pid])=>{
+    const p=r.players.find(pp=>pp.id===pid); if(!p)return;
+    p.depth=(p.depth||0)+1; p.score+=3;
+    report.push({id:pid,name:p.name,action:'advance'});
+  });
+  pingers.forEach(([pid])=>{
+    const p=r.players.find(pp=>pp.id===pid); if(!p)return;
+    p.score+=2;
+    report.push({id:pid,name:p.name,action:'ping'});
+  });
+  const caughtChance=Math.min(0.85,0.15+e.alarm/140);
+  collectors.forEach(([pid])=>{
+    const p=r.players.find(pp=>pp.id===pid); if(!p)return;
+    const base=revealed?16:6;
+    const caught=Math.random()<caughtChance;
+    const amount=caught?Math.max(0,Math.floor(base*0.3)):base;
+    p.score+=amount;
+    report.push({id:pid,name:p.name,action:'collect',amount,caught,revealed});
+  });
+  e.alarm=Math.max(0,Math.min(100, e.alarm + pingers.length*14 - (pingers.length===0?10:0)));
+  ball(r.code,{type:'ECHO_RESULT',round:e.round,total:e.totalRounds,alarm:e.alarm,revealed,report,players:r.players.map(p=>({id:p.id,name:p.name,score:p.score,depth:p.depth||0}))});
+  e.round++;
+  if(e.round>e.totalRounds){ setTimeout(()=>echoEnd(code),1200); return; }
+  setTimeout(()=>echoRound(code),3200);
+}
+function echoEnd(code){
+  const r=rooms.get(code); const e=r?.echo; if(!e||e.ended)return;
+  e.ended=true; clearTimeout(e.t);
+  r.status='waiting';
+  const final=r.players.map(p=>({id:p.id,name:p.name,score:p.score,depth:p.depth||0})).sort((a,b)=>b.score-a.score);
+  ball(code,{type:'ECHO_END',final});
 }
 
 setInterval(()=>{const cut=Date.now()-8*3600000; rooms.forEach((r,c)=>{if(r.created<cut){clearTimers(r);rooms.delete(c);}});},1800000);
