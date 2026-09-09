@@ -2,7 +2,7 @@
   "name": "game-arena-server",
   "version": "5.0.0",
   "main": "server.js",
-  "scripts": { "start": "node server.js" },
+  "scripts": { "start": "node server.js", "start:chat": "node chat-server/server.js" },
   "dependencies": { "ws": "^8.16.0" },
   "engines": { "node": ">=18" }
 }

@@ -1,0 +1,24 @@
+{
+  "expo": {
+    "name": "NexChat",
+    "slug": "nexchat",
+    "scheme": "nexchat",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "assetBundlePatterns": ["**/*"],
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.nexchat.app",
+      "infoPlist": {
+        "NSCameraUsageDescription": "NexChat needs camera access for video calls.",
+        "NSMicrophoneUsageDescription": "NexChat needs microphone access for voice and video calls."
+      }
+    },
+    "android": {
+      "package": "com.nexchat.app",
+      "permissions": ["CAMERA", "RECORD_AUDIO", "MODIFY_AUDIO_SETTINGS"]
+    },
+    "plugins": ["@config-plugins/react-native-webrtc"]
+  }
+}
