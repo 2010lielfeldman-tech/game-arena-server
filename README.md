@@ -1,10 +1,11 @@
 # game-arena-server
 
-This repo contains two separate backends plus a mobile client:
+This repo contains two separate backends plus mobile and web clients:
 
 - **`server.js`** — the original Game Arena WebSocket server (multiplayer mini-games: Gartic Phone, Alias, UNO, Heist).
 - **`chat-server/`** — a new WebSocket + HTTP backend for **NexChat**, a Discord+WhatsApp-style chat app (servers/channels, DMs, media sharing, voice/video calls).
 - **`mobile/`** — the NexChat mobile client, an Expo (React Native) app for iOS/Android.
+- **`web/`** — the NexChat web client, a Vite + React app that runs in any browser and talks to the same `chat-server`.
 
 ## NexChat — Discord + WhatsApp style chat app
 
@@ -59,6 +60,21 @@ npx expo run:android   # or: npx expo run:ios
 Everything else (auth, servers, channels, DMs, media messages) works fine in plain Expo Go — only the call feature needs the native build.
 
 For real-world use across different networks/NATs, add a TURN server to `ICE_SERVERS` in `mobile/src/config.js` (the current setup only has a public STUN server, which won't traverse every network, e.g. symmetric NATs behind strict corporate/mobile networks).
+
+### Running the web app
+
+```bash
+cd web
+npm install
+```
+
+Point it at your backend in `web/src/config.js` (defaults to `ws://localhost:3002`, which works out of the box for local dev since browser and server share the same machine — no LAN IP needed unlike the mobile app). Then:
+
+```bash
+npm run dev
+```
+
+Open the printed `http://localhost:5173` URL. Unlike the mobile app, voice/video calls work immediately — no native build step — because browsers have WebRTC built in. For production, `npm run build` outputs static files in `web/dist/` that can be served by any static host (the chat-server itself doesn't serve the frontend).
 
 ### Architecture notes
 - Single WebSocket connection per client; JSON messages with a `type` field route to handlers (mirrors the pattern used in `server.js`).
