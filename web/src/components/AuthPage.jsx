@@ -2,11 +2,12 @@ import React, { useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 
 const ERROR_MESSAGES = {
-  BAD_NAME: 'Username must be 2-20 characters',
-  BAD_PASS: 'Password must be at least 4 characters',
+  BAD_NAME: 'Username must be 2-20 characters (letters, numbers, _ . -)',
+  BAD_PASS: 'Password must be at least 6 characters',
   NAME_TAKEN: 'That username is already taken',
   WRONG_CREDS: 'Wrong username or password',
   EXPIRED: 'Session expired, please sign in again',
+  SIGNUP_FAILED: 'Could not create that account — try again',
 };
 
 export default function AuthPage() {

@@ -1,49 +1,77 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
-import socket from '../services/socket';
+import { supabase, emailForUsername } from '../lib/supabaseClient';
+import { startPresence } from '../lib/presence';
+import { primeProfile } from '../lib/profileCache';
 
-const TOKEN_KEY = 'nexchat_token';
 const AuthContext = createContext(null);
+
+async function loadProfile(userId) {
+  const { data } = await supabase.from('profiles').select('id, username, color, emoji').eq('id', userId).single();
+  if (data) primeProfile(data);
+  return data;
+}
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [status, setStatus] = useState('booting'); // booting | signedOut | signedIn
   const [authError, setAuthError] = useState(null);
-  const tokenRef = useRef(null);
+  const stopPresenceRef = useRef(null);
 
   useEffect(() => {
-    const offOk = socket.on('AUTH_OK', m => {
-      tokenRef.current = m.token;
-      try { localStorage.setItem(TOKEN_KEY, m.token); } catch {}
-      setUser(m.user);
+    let cancelled = false;
+
+    async function enter(session) {
+      const profile = await loadProfile(session.user.id);
+      if (cancelled) return;
+      setUser(profile ? { id: session.user.id, ...profile } : { id: session.user.id, username: session.user.email });
       setAuthError(null);
       setStatus('signedIn');
-    });
-    const offErr = socket.on('AUTH_ERR', m => {
-      setAuthError(m.code);
+      stopPresenceRef.current?.();
+      stopPresenceRef.current = startPresence(session.user.id);
+    }
+    function leave() {
+      stopPresenceRef.current?.();
+      stopPresenceRef.current = null;
+      setUser(null);
       setStatus('signedOut');
-    });
-    const offProfile = socket.on('PROFILE_UPDATED', m => setUser(m.user));
-    const offConnected = socket.on('_connected', () => {
-      let saved = tokenRef.current;
-      if (!saved) { try { saved = localStorage.getItem(TOKEN_KEY); } catch {} }
-      if (saved) { tokenRef.current = saved; socket.send({ type: 'RESUME', token: saved }); }
-      else setStatus('signedOut');
+    }
+
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      if (session) enter(session); else if (!cancelled) setStatus('signedOut');
     });
 
-    socket.connect();
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (session) enter(session); else leave();
+    });
 
-    return () => { offOk(); offErr(); offProfile(); offConnected(); };
+    return () => { cancelled = true; sub.subscription.unsubscribe(); stopPresenceRef.current?.(); };
   }, []);
 
-  const register = (username, password) => socket.send({ type: 'REGISTER', username, password });
-  const login = (username, password) => socket.send({ type: 'LOGIN', username, password });
-  const logout = () => {
-    tokenRef.current = null;
-    try { localStorage.removeItem(TOKEN_KEY); } catch {}
-    setUser(null);
-    setStatus('signedOut');
+  const register = async (usernameRaw, password, color, emoji) => {
+    setAuthError(null);
+    const { data, error } = await supabase.functions.invoke('signup', {
+      body: { username: usernameRaw, password, color, emoji },
+    });
+    if (error || data?.error) {
+      setAuthError(data?.error || 'SIGNUP_FAILED');
+      return;
+    }
+    await login(usernameRaw, password);
   };
-  const updateProfile = (patch) => socket.send({ type: 'UPDATE_PROFILE', ...patch });
+
+  const login = async (usernameRaw, password) => {
+    setAuthError(null);
+    const { error } = await supabase.auth.signInWithPassword({ email: emailForUsername(usernameRaw), password });
+    if (error) setAuthError('WRONG_CREDS');
+  };
+
+  const logout = async () => { await supabase.auth.signOut(); };
+
+  const updateProfile = async (patch) => {
+    if (!user) return;
+    const { error } = await supabase.from('profiles').update(patch).eq('id', user.id);
+    if (!error) { setUser(prev => ({ ...prev, ...patch })); primeProfile({ ...user, ...patch }); }
+  };
 
   return (
     <AuthContext.Provider value={{ user, status, authError, register, login, logout, updateProfile }}>

@@ -1,10 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
-import socket from '../services/socket';
 import { useAuth } from '../context/AuthContext';
+import { fetchHistory, sendMessage, subscribeMessages, subscribeTyping } from '../lib/api';
 import MessageBubble from './MessageBubble';
 import { MAX_MEDIA_BYTES } from '../config';
 
-export default function ChatPanel({ channelId, title, isDm, dmId, onStartCall }) {
+export default function ChatPanel({ channelId, title, isDm, onStartCall, onBack }) {
   const { user } = useAuth();
   const [messages, setMessages] = useState([]);
   const [text, setText] = useState('');
@@ -12,19 +12,25 @@ export default function ChatPanel({ channelId, title, isDm, dmId, onStartCall })
   const typingTimeout = useRef(null);
   const bottomRef = useRef(null);
   const fileInputRef = useRef(null);
+  const typingRef = useRef(null);
 
   useEffect(() => {
+    let cancelled = false;
     setMessages([]);
-    const offHistory = socket.on('CHANNEL_HISTORY', m => { if (m.channelId === channelId) setMessages(m.messages); });
-    const offMsg = socket.on('MESSAGE', m => { if (m.message.channelId === channelId) setMessages(prev => [...prev, m.message]); });
-    const offTyping = socket.on('TYPING', m => {
-      if (m.channelId !== channelId) return;
-      setTypingUser(m.username);
+    fetchHistory(channelId).then(msgs => { if (!cancelled) setMessages(msgs); }).catch(() => {});
+
+    const offMessages = subscribeMessages(channelId, msg => {
+      setMessages(prev => (prev.some(m => m.id === msg.id) ? prev : [...prev, msg]));
+    });
+    const typing = subscribeTyping(channelId, username => {
+      if (username === user.username) return;
+      setTypingUser(username);
       clearTimeout(typingTimeout.current);
       typingTimeout.current = setTimeout(() => setTypingUser(null), 2500);
     });
-    socket.send({ type: 'JOIN_CHANNEL', channelId });
-    return () => { offHistory(); offMsg(); offTyping(); clearTimeout(typingTimeout.current); };
+    typingRef.current = typing;
+
+    return () => { cancelled = true; offMessages(); typing.unsubscribe(); clearTimeout(typingTimeout.current); };
   }, [channelId]);
 
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages]);
@@ -32,11 +38,11 @@ export default function ChatPanel({ channelId, title, isDm, dmId, onStartCall })
   const send = () => {
     const t = text.trim();
     if (!t) return;
-    socket.send({ type: 'SEND_MESSAGE', channelId, text: t });
+    sendMessage(channelId, user.id, t, null);
     setText('');
   };
   const onKeyDown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } };
-  const onChangeText = (e) => { setText(e.target.value); socket.send({ type: 'TYPING', channelId }); };
+  const onChangeText = (e) => { setText(e.target.value); typingRef.current?.notifyTyping(user.username); };
 
   const pickFile = () => fileInputRef.current?.click();
   const onFileChange = (e) => {
@@ -48,7 +54,7 @@ export default function ChatPanel({ channelId, title, isDm, dmId, onStartCall })
       const dataUrl = reader.result;
       if (dataUrl.length > MAX_MEDIA_BYTES) { alert('File too large — pick something smaller.'); return; }
       const type = file.type.startsWith('image/') ? 'image' : 'file';
-      socket.send({ type: 'SEND_MESSAGE', channelId, text: '', media: { type, data: dataUrl, name: file.name } });
+      sendMessage(channelId, user.id, '', { type, data: dataUrl, name: file.name });
     };
     reader.readAsDataURL(file);
   };
@@ -56,7 +62,10 @@ export default function ChatPanel({ channelId, title, isDm, dmId, onStartCall })
   return (
     <div className="main">
       <div className="main-header">
-        <span>{title}</span>
+        <span style={{ display: 'flex', alignItems: 'center' }}>
+          {onBack && <button className="back-btn" onClick={onBack} aria-label="Back">←</button>}
+          {title}
+        </span>
         {isDm && (
           <div style={{ display: 'flex', gap: 12 }}>
             <button className="icon-btn" title="Voice call" onClick={() => onStartCall(false)}>📞</button>
@@ -66,7 +75,7 @@ export default function ChatPanel({ channelId, title, isDm, dmId, onStartCall })
       </div>
 
       <div className="chat-messages">
-        {messages.map(m => <MessageBubble key={m.id} message={m} mine={m.sender === user.username} />)}
+        {messages.map(m => <MessageBubble key={m.id} message={m} mine={m.sender === user.id} />)}
         <div ref={bottomRef} />
       </div>
       {typingUser && <div className="typing-indicator">{typingUser} is typing…</div>}

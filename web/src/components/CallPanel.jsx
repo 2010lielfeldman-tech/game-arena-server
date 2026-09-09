@@ -2,13 +2,18 @@ import React from 'react';
 import { useCall } from '../hooks/useCall';
 import VideoTile from './VideoTile';
 
-export default function CallPanel({ channelId, title, video, onHangup }) {
+export default function CallPanel({ channelId, title, video, onHangup, onBack }) {
   const { localStream, remoteStreams, connecting, muted, cameraOn, toggleMute, toggleCamera } = useCall(channelId, { video: !!video });
   const remoteEntries = Object.entries(remoteStreams);
 
   return (
     <div className="main">
-      <div className="main-header"><span>{title}</span></div>
+      <div className="main-header">
+        <span style={{ display: 'flex', alignItems: 'center' }}>
+          {onBack && <button className="back-btn" onClick={onBack} aria-label="Back">←</button>}
+          {title}
+        </span>
+      </div>
       <div className="call-screen">
         {connecting ? (
           <div className="call-status">Connecting…</div>

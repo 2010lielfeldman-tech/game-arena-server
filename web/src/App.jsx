@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useAuth } from './context/AuthContext';
-import socket from './services/socket';
+import { sendToUser } from './lib/supabaseClient';
 import AuthPage from './components/AuthPage';
 import ServerRail from './components/ServerRail';
 import ChannelSidebar from './components/ChannelSidebar';
@@ -11,9 +11,9 @@ import CallPanel from './components/CallPanel';
 import ProfilePanel from './components/ProfilePanel';
 import IncomingCallBanner from './components/IncomingCallBanner';
 
-function dmTitle(dm, myUsername) {
+function dmTitle(dm, myId) {
   if (dm.isGroup) return dm.name || dm.members.map(m => m.username).join(', ');
-  const other = dm.members.find(m => m.username !== myUsername);
+  const other = dm.members.find(m => m.id !== myId);
   return other ? other.username : 'Unknown';
 }
 
@@ -24,12 +24,13 @@ export default function App() {
   const [activeChannel, setActiveChannel] = useState(null);
   const [activeDm, setActiveDm] = useState(null);
   const [activeCall, setActiveCall] = useState(null); // {channelId, title, video, dmId}
+  const [mobileView, setMobileView] = useState('list'); // list | detail — only matters below the mobile breakpoint
 
   if (status === 'booting') return null;
   if (status !== 'signedIn') return <AuthPage />;
 
   const selectServer = (server) => {
-    setActiveServer(server); setRail('server'); setActiveCall(null);
+    setActiveServer(server); setRail('server'); setActiveCall(null); setMobileView('list');
     const firstText = server.channels.find(c => c.type === 'text');
     setActiveChannel(firstText || null);
   };
@@ -40,24 +41,32 @@ export default function App() {
       setActiveChannel(channel);
       setActiveCall(null);
     }
+    setMobileView('detail');
   };
-  const selectDm = (dm) => { setActiveDm(dm); setRail('dms'); setActiveCall(null); };
+  const selectDm = (dm) => { setActiveDm(dm); setRail('dms'); setActiveCall(null); setMobileView('detail'); };
   const startDmCall = (video) => {
-    if (activeDm) socket.send({ type: 'CALL_INVITE', dmId: activeDm.id, video });
-    setActiveCall({ channelId: activeDm.id, dmId: activeDm.id, title: dmTitle(activeDm, user.username), video });
+    if (activeDm) {
+      activeDm.members.filter(m => m.id !== user.id).forEach(m => {
+        sendToUser(m.id, 'call_incoming', { dmId: activeDm.id, fromId: user.id, fromUsername: user.username, video });
+      });
+    }
+    setActiveCall({ channelId: activeDm.id, dmId: activeDm.id, title: dmTitle(activeDm, user.id), video });
+    setMobileView('detail');
   };
   const acceptIncoming = (incoming) => {
     setRail('dms');
-    setActiveCall({ channelId: incoming.dmId, dmId: incoming.dmId, title: incoming.from, video: incoming.video });
+    setActiveCall({ channelId: incoming.dmId, dmId: incoming.dmId, title: incoming.fromUsername, video: incoming.video });
+    setMobileView('detail');
   };
+  const backToList = () => setMobileView('list');
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" data-mobile-view={mobileView}>
       <ServerRail
         view={{ type: rail, server: activeServer }}
-        onSelectDms={() => { setRail('dms'); setActiveCall(null); }}
+        onSelectDms={() => { setRail('dms'); setActiveCall(null); setMobileView('list'); }}
         onSelectServer={selectServer}
-        onSelectProfile={() => { setRail('profile'); setActiveCall(null); }}
+        onSelectProfile={() => { setRail('profile'); setActiveCall(null); setMobileView('detail'); }}
       />
 
       {rail === 'server' && activeServer && (
@@ -71,10 +80,10 @@ export default function App() {
       {rail === 'dms' && <DmSidebar activeDmId={activeCall ? null : activeDm?.id} onSelectDm={selectDm} />}
 
       {activeCall ? (
-        <CallPanel channelId={activeCall.channelId} title={activeCall.title} video={activeCall.video} onHangup={() => setActiveCall(null)} />
+        <CallPanel channelId={activeCall.channelId} title={activeCall.title} video={activeCall.video} onHangup={() => { setActiveCall(null); backToList(); }} onBack={() => { setActiveCall(null); backToList(); }} />
       ) : rail === 'server' ? (
         activeChannel ? (
-          <ChatPanel channelId={activeChannel.id} title={`# ${activeChannel.name}`} />
+          <ChatPanel channelId={activeChannel.id} title={`# ${activeChannel.name}`} onBack={backToList} />
         ) : (
           <div className="main"><div className="empty-state">Pick a text channel to start chatting.</div></div>
         )
@@ -82,16 +91,17 @@ export default function App() {
         activeDm ? (
           <ChatPanel
             channelId={activeDm.id}
-            title={dmTitle(activeDm, user.username)}
+            title={dmTitle(activeDm, user.id)}
             isDm
             dmId={activeDm.id}
             onStartCall={startDmCall}
+            onBack={backToList}
           />
         ) : (
           <div className="main"><div className="empty-state">Pick a conversation or start a new one.</div></div>
         )
       ) : (
-        <ProfilePanel />
+        <ProfilePanel onBack={backToList} />
       )}
 
       {rail === 'server' && activeServer && !activeCall && <MemberList serverId={activeServer.id} />}

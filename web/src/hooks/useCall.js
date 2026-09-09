@@ -1,39 +1,56 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
-import socket from '../services/socket';
+import { supabase } from '../lib/supabaseClient';
+import { useAuth } from '../context/AuthContext';
 import { ICE_SERVERS } from '../config';
 
-// Mesh WebRTC: every participant holds one RTCPeerConnection per other
-// participant in the same channelId. Signaling (offer/answer/ICE) is relayed
-// through the chat-server's VOICE_SIGNAL message type.
+// Mesh WebRTC over Supabase Realtime: presence on a per-call channel tells
+// everyone who else is in the call, and broadcast on that same channel
+// relays SDP offers/answers/ICE candidates between specific peers (tagged
+// with `to`/`from` user ids, filtered client-side — Realtime broadcast has
+// no server-side per-recipient routing). To avoid both sides racing to
+// create an offer for the same pair, only the peer with the lexicographically
+// smaller user id initiates.
 export function useCall(channelId, { video } = { video: false }) {
+  const { user } = useAuth();
   const [localStream, setLocalStream] = useState(null);
-  const [remoteStreams, setRemoteStreams] = useState({}); // username -> MediaStream
+  const [remoteStreams, setRemoteStreams] = useState({});
   const [muted, setMuted] = useState(false);
   const [cameraOn, setCameraOn] = useState(!!video);
   const [connecting, setConnecting] = useState(true);
 
   const peersRef = useRef(new Map());
   const localStreamRef = useRef(null);
+  const realtimeRef = useRef(null);
 
-  const makePeerConnection = useCallback((otherUsername) => {
+  const makePeerConnection = useCallback((otherId) => {
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     localStreamRef.current?.getTracks().forEach(track => pc.addTrack(track, localStreamRef.current));
-
     pc.onicecandidate = (e) => {
-      if (e.candidate) socket.send({ type: 'VOICE_SIGNAL', channelId, to: otherUsername, data: { kind: 'ice', candidate: e.candidate } });
+      if (e.candidate) sendSignal(otherId, { kind: 'ice', candidate: e.candidate });
     };
-    pc.ontrack = (e) => {
-      setRemoteStreams(prev => ({ ...prev, [otherUsername]: e.streams[0] }));
-    };
-    peersRef.current.set(otherUsername, pc);
+    pc.ontrack = (e) => setRemoteStreams(prev => ({ ...prev, [otherId]: e.streams[0] }));
+    peersRef.current.set(otherId, pc);
     return pc;
-  }, [channelId]);
-
-  const closePeer = useCallback((username) => {
-    const pc = peersRef.current.get(username);
-    if (pc) { pc.close(); peersRef.current.delete(username); }
-    setRemoteStreams(prev => { const n = { ...prev }; delete n[username]; return n; });
   }, []);
+
+  const sendSignal = (to, data) => {
+    realtimeRef.current?.send({ type: 'broadcast', event: 'signal', payload: { to, from: user.id, data } });
+  };
+
+  const closePeer = useCallback((otherId) => {
+    const pc = peersRef.current.get(otherId);
+    if (pc) { pc.close(); peersRef.current.delete(otherId); }
+    setRemoteStreams(prev => { const n = { ...prev }; delete n[otherId]; return n; });
+  }, []);
+
+  const ensurePeer = useCallback(async (otherId) => {
+    if (peersRef.current.has(otherId)) return;
+    if (user.id > otherId) return; // the other side initiates
+    const pc = makePeerConnection(otherId);
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    sendSignal(otherId, { kind: 'offer', sdp: offer.sdp });
+  }, [makePeerConnection, user.id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -44,36 +61,34 @@ export function useCall(channelId, { video } = { video: false }) {
         if (cancelled) { stream.getTracks().forEach(t => t.stop()); return; }
         localStreamRef.current = stream;
         setLocalStream(stream);
-        setConnecting(false);
-        socket.send({ type: 'VOICE_JOIN', channelId });
       } catch (err) {
         console.error('getUserMedia failed', err);
-        setConnecting(false);
+      } finally {
+        if (!cancelled) setConnecting(false);
       }
     })();
 
-    const offPeers = socket.on('VOICE_PEERS', async m => {
-      if (m.channelId !== channelId) return;
-      for (const username of m.peers) {
-        const pc = makePeerConnection(username);
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        socket.send({ type: 'VOICE_SIGNAL', channelId, to: username, data: { kind: 'offer', sdp: offer.sdp } });
-      }
+    const ch = supabase.channel(`call:${channelId}`, { config: { presence: { key: user.id } } });
+    realtimeRef.current = ch;
+
+    ch.on('presence', { event: 'sync' }, () => {
+      const state = ch.presenceState();
+      const peerIds = Object.keys(state).filter(id => id !== user.id);
+      peerIds.forEach(id => ensurePeer(id));
+      // drop anyone who's no longer present
+      [...peersRef.current.keys()].forEach(id => { if (!peerIds.includes(id)) closePeer(id); });
     });
 
-    const offLeft = socket.on('VOICE_PEER_LEFT', m => { if (m.channelId === channelId) closePeer(m.username); });
-
-    const offSignal = socket.on('VOICE_SIGNAL', async m => {
-      if (m.channelId !== channelId) return;
-      const { from, data } = m;
+    ch.on('broadcast', { event: 'signal' }, async ({ payload }) => {
+      if (payload.to !== user.id) return;
+      const { from, data } = payload;
       let pc = peersRef.current.get(from);
       if (data.kind === 'offer') {
         if (!pc) pc = makePeerConnection(from);
         await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: data.sdp }));
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
-        socket.send({ type: 'VOICE_SIGNAL', channelId, to: from, data: { kind: 'answer', sdp: answer.sdp } });
+        sendSignal(from, { kind: 'answer', sdp: answer.sdp });
       } else if (data.kind === 'answer') {
         if (pc) await pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: data.sdp }));
       } else if (data.kind === 'ice') {
@@ -81,15 +96,16 @@ export function useCall(channelId, { video } = { video: false }) {
       }
     });
 
+    ch.subscribe(async status => { if (status === 'SUBSCRIBED') await ch.track({ joined_at: Date.now() }); });
+
     return () => {
       cancelled = true;
-      offPeers(); offLeft(); offSignal();
-      socket.send({ type: 'VOICE_LEAVE', channelId });
+      supabase.removeChannel(ch);
       peersRef.current.forEach(pc => pc.close());
       peersRef.current.clear();
       localStreamRef.current?.getTracks().forEach(t => t.stop());
     };
-  }, [channelId, video, makePeerConnection, closePeer]);
+  }, [channelId, video, user.id, ensurePeer, closePeer, makePeerConnection]);
 
   const toggleMute = () => {
     const next = !muted;

@@ -1,27 +1,38 @@
 import React, { useEffect, useState } from 'react';
-import socket from '../services/socket';
+import { useAuth } from '../context/AuthContext';
+import { listMyServers, createServer, joinServerByInvite } from '../lib/api';
 import Modal from './Modal';
 
 export default function ServerRail({ view, onSelectDms, onSelectServer, onSelectProfile }) {
+  const { user } = useAuth();
   const [servers, setServers] = useState([]);
   const [modal, setModal] = useState(null); // 'create' | 'join'
   const [name, setName] = useState('');
   const [inviteCode, setInviteCode] = useState('');
+  const [error, setError] = useState(null);
 
-  const refresh = () => socket.send({ type: 'LIST_SERVERS' });
+  const refresh = () => listMyServers(user.id).then(setServers).catch(() => {});
 
-  useEffect(() => {
-    const offList = socket.on('MY_SERVERS', m => setServers(m.servers));
-    const offCreated = socket.on('SERVER_CREATED', m => { closeModal(); refresh(); onSelectServer(m.server); });
-    const offJoined = socket.on('SERVER_JOINED', m => { closeModal(); refresh(); onSelectServer(m.server); });
-    const offConnected = socket.on('_connected', refresh);
-    refresh();
-    return () => { offList(); offCreated(); offJoined(); offConnected(); };
-  }, []);
+  useEffect(() => { refresh(); }, [user.id]);
 
-  const closeModal = () => { setModal(null); setName(''); setInviteCode(''); };
-  const submitCreate = (e) => { e.preventDefault(); if (name.trim()) socket.send({ type: 'CREATE_SERVER', name }); };
-  const submitJoin = (e) => { e.preventDefault(); if (inviteCode.trim()) socket.send({ type: 'JOIN_SERVER', inviteCode }); };
+  const closeModal = () => { setModal(null); setName(''); setInviteCode(''); setError(null); };
+
+  const submitCreate = async (e) => {
+    e.preventDefault();
+    if (!name.trim()) return;
+    const server = await createServer(user.id, name);
+    closeModal(); await refresh(); onSelectServer(server);
+  };
+  const submitJoin = async (e) => {
+    e.preventDefault();
+    if (!inviteCode.trim()) return;
+    try {
+      const server = await joinServerByInvite(user.id, inviteCode);
+      closeModal(); await refresh(); onSelectServer(server);
+    } catch {
+      setError('No server found with that invite code');
+    }
+  };
 
   return (
     <div className="rail">
@@ -53,6 +64,7 @@ export default function ServerRail({ view, onSelectDms, onSelectServer, onSelect
           <form onSubmit={submitJoin}>
             <h3>Join a server</h3>
             <input className="field" placeholder="Invite code" style={{ textTransform: 'uppercase' }} value={inviteCode} onChange={e => setInviteCode(e.target.value)} autoFocus />
+            {error && <div className="error-text">{error}</div>}
             <button className="primary-btn" type="submit">Join</button>
           </form>
         )}
